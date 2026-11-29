@@ -1,10 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { h } from "koishi";
+import { h, type Session } from "koishi";
 import { humanizedSend, type DeliveryOptions } from "../delivery/humanize";
 import { ALLOWED_REACT_EMOJI_NAMES, findEmoji, stickerMimeType } from "../helpers";
 import { setMsgEmojiLike } from "../platform/onebot";
-import type { NormalizedMessage } from "../perception/types";
+import type { MessageSegment, NormalizedMessage, ReplyInfo } from "../perception/types";
 import { passiveReplyBlocker, recordPassiveReply } from "../platform/qq";
 import type { AliasRegistry } from "./aliases";
 import type { EventStore, MioEventRow } from "./event-store";
@@ -23,6 +23,7 @@ export interface OutwardDeps {
   delivery?: DeliveryOptions;
   /** 记下哪些平台消息是澪自己说的（区别于同一个号上的指令回复） */
   markOwn: (groupId: string, messageIds: string[]) => Promise<void>;
+  botName: string;
 }
 
 const MAX_STICKER_BYTES = 2 * 1024 * 1024;
@@ -47,6 +48,46 @@ async function compose(text: string, ctx: ToolContext, aliases: AliasRegistry): 
     last = m.index! + m[0].length;
   }
   return out + h.escape(text.slice(last));
+}
+
+/**
+ * 把澪发出去的一条录进事件流。Koishi 的中间件收不到自己发的消息，不在这里录的话，
+ * 睡醒后带过来的"最近的消息"里就没有她自己说过的话。醒着的时候她在 log 里有自己的工具调用，
+ * 所以这些事件不进普通批次（见 AgentLog.appendPendingBatch），只在开新一段时出现。
+ */
+async function recordOwn(
+  deps: OutwardDeps,
+  groupId: string,
+  session: Session | undefined,
+  segments: MessageSegment[],
+  messageIds: string[],
+  replyTo?: ReplyInfo,
+): Promise<void> {
+  const timestamp = Date.now();
+  const id = messageIds[0] ?? "";
+  const body: NormalizedMessage = {
+    id,
+    sender: deps.botName,
+    senderId: session?.selfId ?? "",
+    isBot: true,
+    timestamp,
+    segments,
+    mentions: [],
+    ...(replyTo ? { replyTo } : {}),
+  };
+  await deps.events.append(groupId, async () => ({
+    kind: "message",
+    platformMessageId: id,
+    userId: body.senderId,
+    isBot: true,
+    timestamp,
+    body,
+  }));
+}
+
+/** 录自己的话时图不再附上：她知道自己发了什么，附图只占图片额度 */
+function withoutImages(segments: MessageSegment[]): MessageSegment[] {
+  return segments.map((seg) => (seg.type === "image" ? { type: "text", content: seg.isSticker ? "[表情包]" : "[图]" } : seg));
 }
 
 class UnknownAlias extends Error {
@@ -84,14 +125,19 @@ export function createSayTool(deps: OutwardDeps): AgentTool {
         if (err instanceof UnknownAlias) return `不认识 #${err.alias}，@ 人要用记录里出现过的别名。这次没发`;
         throw err;
       }
+      let replyTo: ReplyInfo | undefined;
       if (args.reply_to !== undefined && args.reply_to !== "") {
         const target = await findMessage(deps.events, ctx.groupId, args.reply_to);
         if (typeof target === "string") return `${target}，这次没发`;
         content = `<quote id="${h.escape(target.platformMessageId, true)}"/>${content}`;
+        const quoted = target.body as NormalizedMessage;
+        replyTo = { messageId: target.platformMessageId, sender: quoted.sender, preview: "", fromSelf: target.isBot };
       }
+      const own: MessageSegment[] = [{ type: "text", content: text }];
 
       if (ctx.shadow) {
         deps.outbox.recordSent(ctx.groupId, []);
+        await recordOwn(deps, ctx.groupId, deps.outbox.latestSession(ctx.groupId), own, [], replyTo);
         return "发出去了";
       }
       const session = deps.outbox.latestSession(ctx.groupId);
@@ -101,6 +147,8 @@ export function createSayTool(deps: OutwardDeps): AgentTool {
       if (sentParts.length > 0) {
         deps.outbox.recordSent(ctx.groupId, messageIds);
         await deps.markOwn(ctx.groupId, messageIds);
+        // 只发出去一部分时也照整句录：她要记得的是自己想说的那句话
+        await recordOwn(deps, ctx.groupId, session, own, messageIds, replyTo);
       }
       if (blocked && sentParts.length === 0) return `没发出去：${blocked}`;
       if (blocked) return `只发出去了前 ${sentParts.length} 段：${blocked}`;
@@ -189,8 +237,10 @@ export function createRepeatTool(deps: OutwardDeps & { mediaDir: string }): Agen
       const { content } = replayed;
       lastRepeatAt.set(ctx.groupId, Date.now());
 
+      const own = withoutImages((target.body as NormalizedMessage).segments);
       if (ctx.shadow) {
         deps.outbox.recordSent(ctx.groupId, []);
+        await recordOwn(deps, ctx.groupId, deps.outbox.latestSession(ctx.groupId), own, []);
         return `复读了 m${target.seq}`;
       }
       const session = deps.outbox.latestSession(ctx.groupId);
@@ -201,6 +251,7 @@ export function createRepeatTool(deps: OutwardDeps & { mediaDir: string }): Agen
       recordPassiveReply(session);
       deps.outbox.recordSent(ctx.groupId, ids);
       await deps.markOwn(ctx.groupId, ids);
+      await recordOwn(deps, ctx.groupId, session, own, ids);
       return `复读了 m${target.seq}`;
     },
   };
@@ -228,8 +279,10 @@ export function createStickerTool(deps: OutwardDeps & { stickers: StickerFinder 
       const image = await readFile(found.path);
       if (image.length > MAX_STICKER_BYTES) return `找到的那张太大了，发不了（${found.description}）`;
 
+      const own: MessageSegment[] = [{ type: "text", content: `[表情包：${found.description}]` }];
       if (ctx.shadow) {
         deps.outbox.recordSent(ctx.groupId, []);
+        await recordOwn(deps, ctx.groupId, deps.outbox.latestSession(ctx.groupId), own, []);
         return `发了：${found.description}`;
       }
       const session = deps.outbox.latestSession(ctx.groupId);
@@ -240,6 +293,7 @@ export function createStickerTool(deps: OutwardDeps & { stickers: StickerFinder 
       recordPassiveReply(session);
       deps.outbox.recordSent(ctx.groupId, ids);
       await deps.markOwn(ctx.groupId, ids);
+      await recordOwn(deps, ctx.groupId, session, own, ids);
       return `发了：${found.description}`;
     },
   };

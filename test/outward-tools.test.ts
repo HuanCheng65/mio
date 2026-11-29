@@ -44,7 +44,7 @@ async function setup(limits = { minIntervalMs: 0, maxPerHour: 40, maxConsecutive
   await aliases.aliasOf(G, "OPENID_A", "小林");
   const msg: NormalizedMessage = { id: "plat-1", sender: "小林", senderId: "OPENID_A", isBot: false, timestamp: Date.now(), segments: [], mentions: [] };
   await events.append(G, async () => ({ kind: "message", platformMessageId: "plat-1", userId: "OPENID_A", isBot: false, timestamp: msg.timestamp, body: msg }));
-  const deps = { events, aliases, outbox, delivery: instant, markOwn: async () => {} };
+  const deps = { events, aliases, outbox, delivery: instant, markOwn: async () => {}, botName: "澪" };
   return { app, outbox, deps, say: createSayTool(deps) };
 }
 
@@ -56,6 +56,21 @@ test("say escapes text, turns aliases into real mentions and quotes by message i
   assert.equal(await say.run({ text: "@#a1 <3 & @小林#a1 好", reply_to: "m1" }, qq), "发出去了");
   assert.deepEqual(sent, ['<quote id="plat-1"/><at id="OPENID_A"/> &lt;3 &amp; <at id="OPENID_A"/> 好']);
   assert.equal(outbox.isOwnMessage(G, "out1"), true);
+  await app.stop();
+});
+
+test("say records her own line as an event so it survives a sleep", async () => {
+  const { app, outbox, deps, say } = await setup();
+  const { session } = fakeSession();
+  outbox.noteUserMessage(G, session);
+
+  assert.equal(await say.run({ text: "@#a1 早", reply_to: "m1" }, qq), "发出去了");
+  const own = await deps.events.get(G, 2);
+  assert.equal(own?.isBot, true);
+  assert.equal(own?.platformMessageId, "out1");
+  const body = own!.body as NormalizedMessage;
+  assert.deepEqual(body.segments, [{ type: "text", content: "@#a1 早" }]);
+  assert.equal(body.replyTo?.messageId, "plat-1");
   await app.stop();
 });
 

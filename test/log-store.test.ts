@@ -34,7 +34,12 @@ async function setup(maxBatchEvents = 80) {
     const msg: NormalizedMessage = { id, sender: senderId === "U1" ? "白川" : "Masou", senderId, isBot: false, timestamp: Date.now(), segments: [{ type: "text", content: text }], mentions: [], ...extra };
     return events.append(G, async () => ({ kind: "message", platformMessageId: id, userId: senderId, isBot: false, timestamp: msg.timestamp, body: msg }));
   };
-  return { app, log, aliases, say, mediaDir };
+  const own = (text: string) => {
+    const id = `p${++n}`;
+    const msg: NormalizedMessage = { id, sender: "澪", senderId: "SELF", isBot: true, timestamp: Date.now(), segments: [{ type: "text", content: text }], mentions: [] };
+    return events.append(G, async () => ({ kind: "message", platformMessageId: id, userId: "SELF", isBot: true, timestamp: msg.timestamp, body: msg }));
+  };
+  return { app, log, aliases, say, own, mediaDir };
 }
 
 const textOf = (entry: { content: { type: string; text?: string }[] }) => entry.content[0].text!;
@@ -57,6 +62,27 @@ test("appends only events after the previous batch, once, with stable aliases", 
   const entries = await log.entries(G);
   assert.deepEqual(entries.map((e) => e.lastSeq), [2, 3]);
   assert.equal(await log.tokenCount(G), entries.reduce((s, e) => s + e.tokens, 0));
+  await app.stop();
+});
+
+test("her own lines stay out of batches but open the next segment", async () => {
+  const { app, log, say, own } = await setup();
+  await say("U1", "要 offer 吗");
+  await log.appendPendingBatch(G);
+  await own("我要 不用上班的");
+  assert.equal(await log.appendPendingBatch(G), null, "her own line alone is not a new batch");
+
+  await say("U2", "你也要吗", { replyTo: { messageId: "p2", sender: "澪", preview: "我要 不用上班的", fromSelf: true } });
+  const batch = await log.appendPendingBatch(G);
+  assert.doesNotMatch(textOf(batch!), /澪（你） .*: 我要/);
+  assert.match(textOf(batch!), /\[m3\] Masou#a2 .*: ↩澪（你）「我要 不用上班的」 你也要吗$/);
+
+  await own("要");
+  const start = await log.startSegment(G, "<sketch>s</sketch>", 10);
+  const text = textOf(start);
+  assert.match(text, /\[m2\] 澪（你） .*: 我要 不用上班的/);
+  assert.match(text, /\[m4\] 澪（你） .*: 要$/, "a line said after the last batch is carried over too");
+  assert.equal(start.lastSeq, 3, "the segment still picks up from the last batch");
   await app.stop();
 });
 

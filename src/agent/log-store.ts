@@ -173,7 +173,8 @@ export class AgentLog {
   appendPendingBatch(groupId: string): Promise<MioLogEntryRow | null> {
     return this.serial(groupId, async () => {
       const after = await this.lastSeq(groupId);
-      const pending = await this.ctx.database.get("mio.event", { groupId, seq: { $gt: after } }, { sort: { seq: "asc" } });
+      // 澪自己发的话醒着时已经在 log 里（她的工具调用），不再当新消息给她看
+      const pending = (await this.ctx.database.get("mio.event", { groupId, seq: { $gt: after } }, { sort: { seq: "asc" } })).filter((e) => !e.isBot);
       if (pending.length === 0) return null;
 
       const skipped = Math.max(0, pending.length - this.options.maxBatchEvents);
@@ -192,7 +193,10 @@ export class AgentLog {
     return this.serial(groupId, async () => {
       const segment = (await this.currentSegment(groupId)) + 1;
       const after = await this.lastSeq(groupId);
-      const tail = (await this.ctx.database.get("mio.event", { groupId, seq: { $lte: after } }, { sort: { seq: "desc" }, limit: tailEvents })).reverse() as MioEventRow[];
+      // 她最后说的几句可能还没被哪一批带过（自己的话不进批次），一起带上；群友那边没看到的新消息留给下一批
+      const ownAfter = await this.ctx.database.get("mio.event", { groupId, seq: { $gt: after }, isBot: true }, { sort: { seq: "asc" } });
+      const seen = (await this.ctx.database.get("mio.event", { groupId, seq: { $lte: after } }, { sort: { seq: "desc" }, limit: tailEvents })).reverse();
+      const tail = [...seen, ...ownAfter].slice(-tailEvents) as MioEventRow[];
 
       let content: LogPart[] = [{ type: "text", text: preamble }];
       if (tail.length > 0) {
@@ -246,8 +250,9 @@ export class AgentLog {
 
     const seqByMessageId = new Map<string, number>();
     if (referenced.size > 0) {
-      const rows = await this.ctx.database.get("mio.event", { groupId, platformMessageId: { $in: [...referenced] } }, ["platformMessageId", "seq"]);
-      for (const row of rows) seqByMessageId.set(row.platformMessageId, row.seq);
+      const rows = await this.ctx.database.get("mio.event", { groupId, platformMessageId: { $in: [...referenced] } }, ["platformMessageId", "seq", "isBot"]);
+      // 回复澪的消息照旧渲染成 ↩澪（你）「…」：她自己的话不在批次里，给编号她也对不上
+      for (const row of rows) if (!row.isBot) seqByMessageId.set(row.platformMessageId, row.seq);
     }
 
     const annotations = options.annotate && this.options.annotate ? await this.options.annotate(groupId, events) : [];

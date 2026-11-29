@@ -94,7 +94,7 @@ export function tryBootstrapAgent(ctx: Context, config: MioConfig, logger: Logge
     },
   });
 
-  const outwardDeps = { events, aliases, outbox, markOwn: markOwnSends(ctx) };
+  const outwardDeps = { events, aliases, outbox, markOwn: markOwnSends(ctx), botName: config.botName };
   const memoryDeps = { ctx, notes, aliases, events };
   const tools: AgentTool[] = [
     createSayTool(outwardDeps),
