@@ -108,7 +108,7 @@ export function createSayTool(deps: OutwardDeps): AgentTool {
       type: "object",
       properties: {
         text: { type: "string", description: "要说的话，就是群友会看到的原文" },
-        reply_to: { type: "string", description: "可选。想引用回复某条消息时填它的编号，如 m12；接着话题说一般不需要" },
+        reply_to: { type: "string", description: "可选。要引用回复的那条消息的编号，如 m12。紧接着最近一两条说可以不填；接的是更早的话、隔了一阵，或者群里几个话题同时在聊，就要填，不然没人知道你在接谁" },
       },
       required: ["text"],
     },
