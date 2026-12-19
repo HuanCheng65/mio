@@ -268,6 +268,30 @@ test("a sleep that does not end with the two sections leaves the log alone", asy
   await app.stop();
 });
 
+test("a failed sleep takes its instruction and steps back out of the log", async () => {
+  const note: AgentTool = { name: "note", description: "", parameters: {}, async run() { return "记下了"; } };
+  const { app, log, runtime, requests, say } = await setup(
+    [reply(), reply([call("c1", "note", {})]), reply([], { content: "写到一半" }), reply()],
+    { tools: [note] },
+  );
+  await say("早");
+  await runtime.wake(G);
+  const before = (await log.entries(G)).map((e) => e.id);
+
+  await say("晚安");
+  await assert.rejects(runtime.requestSleep(G), /没有按 <sketch> <handoff> 格式收尾/);
+  const after = await log.entries(G);
+  assert.deepEqual(after.slice(0, before.length).map((e) => e.id), before);
+  assert.deepEqual(after.slice(before.length).map((e) => e.role), ["user"], "only the batch the sleep took in stays");
+  assert.match((after.at(-1)!.content[0] as any).text, /晚安/);
+
+  await say("在吗");
+  await runtime.wake(G);
+  const last = requests.at(-1)!;
+  assert.ok(!JSON.stringify(last).includes("睡前整理"), "the next wake does not see the abandoned instruction");
+  await app.stop();
+});
+
 test("small logs are not consolidated", async () => {
   const { app, runtime, requests, say } = await setup([], { sleep: { minTokens: 10_000 } });
   await say("早");

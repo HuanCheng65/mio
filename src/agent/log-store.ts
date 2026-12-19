@@ -316,6 +316,16 @@ export class AgentLog {
     });
   }
 
+  /** 删掉当前段里从 id 这一条起（含）往后的条目，返回删了几条。用来撤回一次没完成的睡前整理 */
+  discardFrom(groupId: string, id: number): Promise<number> {
+    return this.serial(groupId, async () => {
+      const segment = await this.currentSegment(groupId);
+      const result = await this.ctx.database.remove("mio.log_entry", { groupId, segment, id: { $gte: id } });
+      if (result.removed === undefined) throw new Error(`[${groupId}] 删除 log 条目时数据库没有报告删了几条`);
+      return result.removed;
+    });
+  }
+
   async entries(groupId: string): Promise<MioLogEntryRow[]> {
     const segment = await this.currentSegment(groupId);
     return this.ctx.database.get("mio.log_entry", { groupId, segment }, { sort: { id: "asc" } });

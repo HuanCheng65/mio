@@ -155,21 +155,30 @@ export class AgentRuntime {
     }
 
     if (takeArrivals) await this.log.appendPendingBatch(groupId);
-    await this.log.appendEntry(groupId, {
+    const instruction = await this.log.appendEntry(groupId, {
       role: "user",
       content: [{ type: "text", text: this.options.prompts().sleep.replace("{time}", clockNow()) }],
     });
-    const result = await this.steps(groupId, { maxSteps: this.options.sleep.maxSteps, allowOutward: false, appendArrivals: false });
-    if (result.endedWithTools) throw new Error(`[${groupId}] 睡前整理用完 ${this.options.sleep.maxSteps} 步，还没写出群速写和交接`);
+    let preamble: string;
+    try {
+      const result = await this.steps(groupId, { maxSteps: this.options.sleep.maxSteps, allowOutward: false, appendArrivals: false });
+      if (result.endedWithTools) throw new Error(`[${groupId}] 睡前整理用完 ${this.options.sleep.maxSteps} 步，还没写出群速写和交接`);
 
-    // 用 XML 标签而不是【群速写】【交接】：Claude 会把【群速写】写成【群群速写】【群变速写】，整理就失败了
-    const sections = /<sketch>([\s\S]*?)<\/sketch>[\s\S]*?<handoff>([\s\S]*?)<\/handoff>/.exec(result.text);
-    if (!sections) throw new Error(`[${groupId}] 睡前整理没有按 <sketch> <handoff> 格式收尾:\n${result.text}`);
-    const preamble = `〔群速写〕\n${sections[1].trim()}\n\n〔上一段的交接〕\n${sections[2].trim()}`;
+      // 用 XML 标签而不是【群速写】【交接】：Claude 会把【群速写】写成【群群速写】【群变速写】，整理就失败了
+      const sections = /<sketch>([\s\S]*?)<\/sketch>[\s\S]*?<handoff>([\s\S]*?)<\/handoff>/.exec(result.text);
+      if (!sections) throw new Error(`[${groupId}] 睡前整理没有按 <sketch> <handoff> 格式收尾:\n${result.text}`);
+      preamble = `〔群速写〕\n${sections[1].trim()}\n\n〔上一段的交接〕\n${sections[2].trim()}`;
+    } catch (error) {
+      // 没完成的整理指令留在 log 里，之后每次唤醒她都会接着"整理"、重写交接，又撞上同一个失败（2026-12 主群
+      // 因 maxTokens 截断卡了几天）。撤回这次整理写进 log 的一切，log 回到整理前；整理期间 remember 记下的
+      // 笔记已经存好，不受影响。错误照常抛给调用方记录，下次该睡时重新整理
+      await this.log.discardFrom(groupId, instruction.id);
+      throw error;
+    }
 
     await this.log.startSegment(groupId, preamble, this.options.sleep.tailEvents);
     this.options.onSegmentStart(groupId);
-    this.logger.info(`[${groupId}] 睡前整理完成，${tokens} tokens 的 log 收成新的一段`);
+    this.logger.info(`[${groupId}] 睡前整理完成，${tokens} tokens 的 log 收成新的一段，新一段开头 ${preamble.length} 字`);
     const released = await this.log.releaseUnusedImages();
     if (released > 0) this.logger.info(`[${groupId}] 释放了 ${released} 张不再引用的图`);
   }
